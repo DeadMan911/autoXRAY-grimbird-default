@@ -13,8 +13,11 @@
 #   T4  отпечаток профиля == константе GRIMBIRD_PROFILE_FP в скрипте
 #   T5  рендер клиентской JSON-подписки (3 конфига) с фиктивными данными:
 #       валидный JSON; routing/dns точно соответствуют DEFAULT.JSON
-#       (списки и порядок); outbound-теги proxy/direct/block, proxy первый;
-#       все geo-теги конфигов входят в теги профиля (chunk-safe для iOS)
+#       (списки и порядок); outbound-теги proxy/direct/block существуют
+#       (ровно по одному), proxy — ПЕРВЫЙ (трафик вне правил уходит через
+#       proxy, соответствует GlobalProxy=true); нет balancers и catch-all
+#       правил; цели правил существуют; все geo-теги конфигов входят в теги
+#       профиля (chunk-safe для iOS)
 #   T6  рендер серверного config.json: валидный JSON; удалены противоречащие
 #       DEFAULT правила; защитные правила сохранены; инбаунды не изменены
 #   T7  рендер nginx-конфига: заголовки routing (deeplink), routing-enable 1,
@@ -157,6 +160,26 @@ for i in 0 1 2; do
     C="$TMP/c$i.json"; jq ".[$i]" "$SUBJSON" > "$C" 2>/dev/null || { bad "конфиг #$i не извлечён"; ALL_OK=0; continue; }
     tags=$(jq -r '[.outbounds[].tag] | join(",")' "$C")
     [[ "$tags" == "proxy,direct,block" ]] || { bad "#$i outbounds: $tags (ожидалось proxy,direct,block)"; ALL_OK=0; }
+    # --- outbound по умолчанию: в Xray несовпавший трафик идёт в ПЕРВЫЙ outbound ---
+    first_ob=$(jq -r '.outbounds[0].tag // empty' "$C")
+    [[ "$first_ob" == "proxy" ]] || { bad "#$i первый outbound '$first_ob' != proxy — трафик вне правил пойдёт не через прокси"; ALL_OK=0; }
+    # --- proxy, direct и block существуют (ровно по одному) ---
+    for t in proxy direct block; do
+        n=$(jq --arg t "$t" '[.outbounds[].tag | select(. == $t)] | length' "$C")
+        [[ "$n" == "1" ]] || { bad "#$i outbound '$t': найдено $n (нужен ровно 1)"; ALL_OK=0; }
+    done
+    # --- ничто не переопределяет выход по умолчанию: balancers отсутствуют ---
+    bals=$(jq '(.routing.balancers // []) | length' "$C")
+    [[ "$bals" == "0" ]] || { bad "#$i присутствует routing.balancers ($bals)"; ALL_OK=0; }
+    # --- все правила ссылаются на существующие outbound-теги ---
+    dangling=$(jq -r '[.routing.rules[].outboundTag] | unique | .[]' "$C" | while read -r t; do
+        [[ -n "$t" ]] || { echo "(пустой outboundTag)"; continue; }
+        jq -e --arg t "$t" 'any(.outbounds[]; .tag == $t)' "$C" >/dev/null || echo "$t"
+    done)
+    [[ -z "$dangling" ]] || { bad "#$i правила ссылаются на несуществующие outbound: $dangling"; ALL_OK=0; }
+    # --- нет catch-all правил без селекторов (иначе перехватили бы трафик по умолчанию) ---
+    catchall=$(jq '[.routing.rules[] | select(((.domain // []) | length) == 0 and ((.ip // []) | length) == 0 and ((.port // "") | length) == 0 and ((.protocol // []) | length) == 0 and ((.inboundTag // []) | length) == 0)] | length' "$C")
+    [[ "$catchall" == "0" ]] || { bad "#$i найдено catch-all правил без селекторов: $catchall"; ALL_OK=0; }
     [[ "$(jq -r '.routing.domainStrategy' "$C")" == "IPIfNonMatch" ]] || { bad "#$i domainStrategy"; ALL_OK=0; }
     nrules=$(jq '.routing.rules | length' "$C")
     [[ "$nrules" == "3" ]] || { bad "#$i rules=$nrules (ожидалось 3: proxy-domains, direct-domains, direct-ip)"; ALL_OK=0; }
@@ -187,7 +210,15 @@ for i in 0 1 2; do
     itags=$(jq -r '[.inbounds[].tag] | join(",")' "$C")
     [[ "$itags" == "socks-in,socks-sb,http-in" ]] || { bad "#$i инбаунды изменены: $itags"; ALL_OK=0; }
 done
-[[ "$ALL_OK" == "1" ]] && ok "все 3 конфига точно соответствуют DEFAULT.JSON (правила, порядок, DNS, hosts, инбаунды)"
+# Дефолт профиля (GlobalProxy=true) совпадает с дефолтным outbound JSON-конфигов
+GP=$(jq -r '.GlobalProxy // empty' "$TMP/profile.json")
+FO=$(jq -r '.[0].outbounds[0].tag // empty' "$SUBJSON" 2>/dev/null)
+if [[ "$GP" == "true" && "$FO" == "proxy" ]]; then
+    ok "GlobalProxy=true (профиль DEFAULT) ⟹ дефолтный выход proxy: во всех конфигах первый outbound — proxy, несовпавший трафик идёт через прокси"
+else
+    bad "рассогласование дефолтного выхода: GlobalProxy='$GP', первый outbound='$FO' (ожидалось true/proxy)"
+fi
+[[ "$ALL_OK" == "1" ]] && ok "все 3 конфига точно соответствуют DEFAULT.JSON (правила, порядок, DNS, hosts, инбаунды, outbounds)"
 
 # geo-теги конфигов ⊆ теги профиля (chunk-safe / asset-safe)
 jq -r '[.[] | .. | strings | select(test("^(geosite|geoip):"))] | unique | .[]' "$SUBJSON" 2>/dev/null | sort -u > "$TMP/cfg_tags.txt"
