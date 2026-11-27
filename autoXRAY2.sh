@@ -1,15 +1,16 @@
 #!/bin/bash
+set -o pipefail
 
 # ============================================================================
 # autoXRAY2.sh — модификация "grimbird-default"
 #
 # Оригинал: autoXRAY (c) xVRVx — https://github.com/xVRVx/autoXRAY
-#   исходный commit: 161c13e61bb8d2776d9dd46e85347844a23d3469 (2026-10-31)
+#   исходный commit: f8dbf2c538a1fcf165b03e06a06a58ab88860b29 (2026-11-20)
 #   Лицензия: GNU GPL v3 (см. файл LICENSE). Авторские уведомления сохранены.
 #
 # Профиль маршрутизации: GrimbirdUsers/ru-routing-dat, HAPP/DEFAULT.JSON
 #   (c) GrimbirdUsers — https://github.com/GrimbirdUsers/ru-routing-dat
-#   зафиксированный commit: c946da826938a08220858ea9bd4b8fbdac7eae62 (2026-10-25)
+#   зафиксированный commit: 44782ee3175cfc03ce7b2be535256b85ddf77834 (2026-11-22)
 #
 # ЭТО ИЗМЕНЁННАЯ ВЕРСИЯ (GPL-3.0, раздел 5a). Перечень изменений:
 #   1. Подписка отдаётся с заголовком routing = happ://routing/onadd/<профиль
@@ -42,7 +43,7 @@ YEL='\033[1;33m'
 CYAN='\033[1;36m'
 NC='\033[0m' # No Color
 
-echo -e "${GRN}Версия: 157-grimbird-default.1 (на основе autoXRAY v157) ${NC}"
+echo -e "${GRN}Версия: 165-grimbird-default.1 (на основе autoXRAY v165) ${NC}"
 sleep 1
 
 [[ $EUID -eq 0 ]] || { echo -e "${RED}❌ Скрипту нужны root права!${NC}"; exit 1; }
@@ -59,13 +60,101 @@ if [ -z "$DOMAIN" ]; then
     exit 1
 fi
 
+export DEBIAN_FRONTEND=noninteractive
+
+# === НАСТРОЙКА SWAP ===
+CURRENT_SWAP_MB=$(free -m | awk '/^Swap:/ {print $2}')
+if [ "${CURRENT_SWAP_MB:-0}" -eq 0 ]; then
+    TOTAL_RAM_MB=$(free -m | awk '/^Mem:/ {print $2}')
+    if [ "$TOTAL_RAM_MB" -gt 2048 ]; then
+        SWAP_MB=4096
+    else
+        SWAP_MB=2048
+    fi
+
+    if ! fallocate -l "${SWAP_MB}M" /swapfile 2>/dev/null; then
+        dd if=/dev/zero of=/swapfile bs=1M count="$SWAP_MB" status=none
+    fi
+    chmod 600 /swapfile
+    mkswap /swapfile >/dev/null 2>&1
+
+    if ! swapon /swapfile 2>/dev/null; then
+        rm -f /swapfile
+        dd if=/dev/zero of=/swapfile bs=1M count="$SWAP_MB" status=none
+        chmod 600 /swapfile
+        mkswap /swapfile >/dev/null 2>&1
+        swapon /swapfile 2>/dev/null || true
+    fi
+
+    if swapon --show | grep -q "/swapfile"; then
+        grep -q "^/swapfile " /etc/fstab || echo "/swapfile none swap sw 0 0" >> /etc/fstab
+        echo -e "${GRN}✅ Swap файл создан и активирован: ${SWAP_MB} МБ${NC}"
+    else
+        rm -f /swapfile
+        echo -e "${YEL}⚠️ Не удалось включить Swap (возможно, ограничение контейнера LXC/OpenVZ).${NC}"
+    fi
+fi
+
+# === ЛИМИТЫ (PAM + SYSTEMD + JOURNALD) ===
+cat <<EOF > /etc/security/limits.d/99-autoXRAY.conf
+*       soft    nofile  1048576
+*       hard    nofile  1048576
+root    soft    nofile  1048576
+root    hard    nofile  1048576
+EOF
+ulimit -n 65535
+
+mkdir -p /etc/systemd/system.conf.d
+cat <<EOF > /etc/systemd/system.conf.d/99-limits.conf
+[Manager]
+DefaultLimitNOFILE=1048576
+DefaultLimitNPROC=512000
+EOF
+systemctl daemon-reexec
+
+mkdir -p /etc/systemd/journald.conf.d
+cat <<EOF > /etc/systemd/journald.conf.d/99-limit.conf
+[Journal]
+Storage=volatile
+RuntimeMaxUse=20M
+EOF
+systemctl restart systemd-journald
+rm -rf /var/log/journal/*
+
+# === SYSCTL (BBR, БУФЕРЫ, ОЧЕРЕДИ И ПОРТЫ) ===
+cat <<EOF > /etc/sysctl.d/999-autoXRAY.conf
+net.core.default_qdisc=fq
+net.ipv4.tcp_congestion_control=bbr
+net.ipv4.tcp_mtu_probing=1
+net.core.somaxconn=65535
+net.core.netdev_max_backlog=16384
+net.ipv4.tcp_max_syn_backlog=65535
+net.ipv4.tcp_syncookies=1
+net.ipv4.ip_local_port_range=10000 65535
+net.ipv4.ip_local_reserved_ports=10443,40000
+net.core.rmem_max=16777216
+net.core.wmem_max=16777216
+net.ipv4.tcp_rmem=4096 87380 16777216
+net.ipv4.tcp_wmem=4096 65536 16777216
+net.ipv4.tcp_tw_reuse=1
+net.ipv4.tcp_fin_timeout=15
+fs.file-max=2097152
+vm.swappiness=10
+EOF
+sysctl --system >/dev/null 2>&1
+echo -e "${GRN}✅ BBR, TCP-буферы, лимиты (NOFILE=1048576) и Journald (RAM 20M) настроены${NC}"
+
 KEYRING_PKG=$([ "$ID" = "ubuntu" ] && echo "ubuntu-keyring" || echo "debian-archive-keyring")
 
 echo -e "${YEL}Подготовка официального репозитория Nginx для $ID ($VERSION_CODENAME)...${NC}"
 apt-get update && apt-get install -y curl gnupg2 ca-certificates lsb-release $KEYRING_PKG jq dnsutils openssl wget tar socat cron gettext-base
 
 # Добавление ключа и репозитория nginx.org
-curl -fsSL https://nginx.org/keys/nginx_signing.key | gpg --dearmor --yes -o /usr/share/keyrings/nginx-archive-keyring.gpg
+if ! curl -fsSL https://nginx.org/keys/nginx_signing.key | gpg --dearmor --yes \
+    | tee /usr/share/keyrings/nginx-archive-keyring.gpg >/dev/null; then
+    echo -e "${RED}❌ Ошибка загрузки GPG-ключа Nginx!${NC}"
+    exit 1
+fi
 
 echo "deb [signed-by=/usr/share/keyrings/nginx-archive-keyring.gpg] https://nginx.org/packages/$ID $VERSION_CODENAME nginx" \
     | tee /etc/apt/sources.list.d/nginx.list >/dev/null
@@ -74,7 +163,25 @@ echo -e "Package: *\nPin: origin nginx.org\nPin: release o=nginx\nPin-Priority: 
     | tee /etc/apt/preferences.d/99nginx >/dev/null
 
 apt-get update
-apt-get install -y nginx
+apt-get install -y nginx || { echo -e "${RED}❌ Ошибка установки Nginx!${NC}"; exit 1; }
+
+# Тюнинг воркеров в /etc/nginx/nginx.conf
+sed -i 's/worker_connections.*/worker_connections 16384;/' /etc/nginx/nginx.conf
+if ! grep -q "worker_rlimit_nofile" /etc/nginx/nginx.conf; then
+    sed -i '/worker_processes/a worker_rlimit_nofile 65535;' /etc/nginx/nginx.conf
+fi
+
+# Drop-in для автоперезапуска Nginx, лимита дескрипторов и очистки сокета при аварийном завершении (OOM/SIGKILL)
+mkdir -p /etc/systemd/system/nginx.service.d
+cat <<'EOF' > /etc/systemd/system/nginx.service.d/override.conf
+[Service]
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=1048576
+ExecStartPre=-/bin/rm -f /dev/shm/nginx.sock
+EOF
+systemctl daemon-reload
+
 systemctl enable --now nginx
 systemctl enable --now cron
 
@@ -95,8 +202,8 @@ if [ "$LOCAL_IP" != "$DNS_IP" ]; then
 fi
 
 # === ВОПРОСЫ ПОЛЬЗОВАТЕЛЮ ===
-read -p "$(echo -e "\n${YEL}Устанавливать Web Proxy для Telegram? (y/n, по умолчанию y): ${NC}")" choice_mtp
-choice_mtp=${choice_mtp:-y}
+read -p "$(echo -e "\n${YEL}Устанавливать Web Proxy для Telegram? (y/n, по умолчанию n): ${NC}")" choice_mtp
+choice_mtp=${choice_mtp:-n}
 if [[ "$choice_mtp" =~ ^[Yy]$ ]]; then
     INSTALL_MTP=true
     NGINX_web_proxy='    # web proxy
@@ -141,37 +248,46 @@ case $fp_choice in
 esac
 # ============================
 
-# Включаем BBR, MTU Probing и расширенные TCP-буферы ядра
-cat <<EOF > /etc/sysctl.d/999-autoXRAY.conf
-net.core.default_qdisc=fq
-net.ipv4.tcp_congestion_control=bbr
-net.ipv4.tcp_mtu_probing=1
-net.core.rmem_max=16777216
-net.core.wmem_max=16777216
-net.ipv4.tcp_rmem=4096 87380 16777216
-net.ipv4.tcp_wmem=4096 65536 16777216
-EOF
-sysctl --system >/dev/null 2>&1
-echo -e "${GRN}BBR, TCP буферы и MTU Probing активированы${NC}"
+# BBR/TCP-буферы/лимиты уже настроены выше (swap/limits/sysctl-блок).
 
-cat <<EOF > /etc/security/limits.d/99-autoXRAY.conf
-*       soft    nofile  1048576
-*       hard    nofile  1048576
-root    soft    nofile  1048576
-root    hard    nofile  1048576
-EOF
-ulimit -n 65535
-echo -e "${GRN}Лимиты применены. Текущий ulimit -n: $(ulimit -n) ${NC}"
-
-# Создание директории сайта
-WEB_PATH="/var/www/$DOMAIN"
-mkdir -p "$WEB_PATH"
-
-# Генерируем сайт маскировку
-bash -c "$(curl -sL https://github.com/xVRVx/autoXRAY/raw/refs/heads/main/test/gen_page3.sh)" -- "$WEB_PATH"
-
+# (WEB_PATH создаётся и маскировка генерируется после успешного выпуска сертификата — см. ниже)
 # Установка Xray
-bash -c "$(curl -sL https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ install --version v26.10.31
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/XTLS/Xray-install/main/install-release.sh)" @ install --version v26.11.9 || { echo -e "${RED}❌ Ошибка установки Xray!${NC}"; exit 1; }
+
+# Drop-in для Xray: автоперезапуск, лимит дескрипторов и GOMEMLIMIT
+TOTAL_RAM_MB=$(free -m | awk '/^Mem:/ {print $2}')
+if [ "$INSTALL_MTP" = true ]; then
+    XRAY_RESERVE=340
+    XRAY_PCT=70
+else
+    XRAY_RESERVE=260
+    XRAY_PCT=75
+fi
+
+BY_RESERVE=$(( TOTAL_RAM_MB - XRAY_RESERVE ))
+BY_PERCENT=$(( TOTAL_RAM_MB * XRAY_PCT / 100 ))
+
+XRAY_MEM_MB=$BY_RESERVE
+[ "$BY_PERCENT" -lt "$XRAY_MEM_MB" ] && XRAY_MEM_MB=$BY_PERCENT
+[ "$XRAY_MEM_MB" -lt 256 ] && XRAY_MEM_MB=256
+
+mkdir -p /etc/systemd/system/xray.service.d
+cat <<EOF > /etc/systemd/system/xray.service.d/override.conf
+[Service]
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=1048576
+Environment="GOMEMLIMIT=${XRAY_MEM_MB}MiB"
+EOF
+systemctl daemon-reload
+
+# Проверка активности IPv6 для корректной работы ACME HTTP-01 на порту 80
+IPV6_LISTEN_DEFAULT=""
+IPV6_LISTEN=""
+if [ -f /proc/net/if_inet6 ] && [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null)" != "1" ]; then
+    IPV6_LISTEN_DEFAULT="listen [::]:80 default_server;"
+    IPV6_LISTEN="listen [::]:80;"
+fi
 
 # ==========================================
 # Блок ACME.SH (Установка и выпуск сертификата)
@@ -182,6 +298,7 @@ mkdir -p /var/www/html
 cat <<EOF > "$CONFIG_PATH"
 server {
 	listen 80 default_server;
+	${IPV6_LISTEN_DEFAULT}
 	server_name _;
 
 	location /.well-known/acme-challenge/ {
@@ -194,10 +311,11 @@ server {
 	}
 }
 EOF
-systemctl reload nginx
+nginx -t && systemctl reload nginx || { echo -e "${RED}❌ Ошибка конфигурации nginx (ACME)!${NC}"; exit 1; }
 
 mkdir -p /var/lib/xray/cert/
 
+export HOME=/root
 ACME_BIN="$HOME/.acme.sh/acme.sh"
 
 if [ ! -f "$ACME_BIN" ]; then
@@ -218,49 +336,60 @@ if [ ! -f "$ACME_BIN" ]; then
     exit 1
 fi
 
-CERT_EXISTS=false
-if $ACME_BIN --list | grep -q "$DOMAIN"; then
-    echo -e "${GRN}Сертификат для $DOMAIN уже существует в acme.sh.${NC}"
-    CERT_EXISTS=true
+if [ -s /var/lib/xray/cert/fullchain.pem ] && { \
+   ! openssl x509 -in /var/lib/xray/cert/fullchain.pem -noout -checkhost "$DOMAIN" >/dev/null 2>&1 || \
+   ! openssl x509 -in /var/lib/xray/cert/fullchain.pem -noout -checkend 604800 >/dev/null 2>&1; \
+}; then
+    echo -e "${YEL}⚠️ Старый сертификат не подходит для $DOMAIN или скоро истекает — удаляем для перевыпуска...${NC}"
+    rm -f /var/lib/xray/cert/fullchain.pem /var/lib/xray/cert/privkey.pem
 fi
 
-if [ "$CERT_EXISTS" = false ]; then
+# Если сертификата или ключа нет — вычищаем старые домены из acme.sh и выпускаем новый
+if [ ! -s /var/lib/xray/cert/fullchain.pem ] || [ ! -s /var/lib/xray/cert/privkey.pem ]; then
+    for old_conf in "$HOME/.acme.sh"/*/*.conf; do
+        [ -f "$old_conf" ] || continue
+        grep -q "^Le_Domain=" "$old_conf" || continue
+        old_dom=$(grep -m1 "^Le_Domain=" "$old_conf" | cut -d'=' -f2 | tr -d "'\"")
+        if [ -n "$old_dom" ] && [ "$old_dom" != "$DOMAIN" ]; then
+            echo -e "${YEL}🧹 Удаляем старый домен $old_dom из acme.sh...${NC}"
+            "$ACME_BIN" --remove -d "$old_dom" --ecc >/dev/null 2>&1 || true
+            "$ACME_BIN" --remove -d "$old_dom" >/dev/null 2>&1 || true
+            rm -rf "$HOME/.acme.sh/${old_dom}_ecc" "$HOME/.acme.sh/${old_dom}"
+        fi
+    done
+
     $ACME_BIN --register-account -m mail@$DOMAIN --server zerossl
 
     echo -e "\n${YEL}Выпуск сертификата (сначала ZeroSSL, затем Let's Encrypt)...${NC}"
-    $ACME_BIN --issue -d "$DOMAIN" -w /var/www/html --server zerossl --keylength ec-256
-    RET=$?
-    
-    if [ $RET -ne 0 ]; then
-        echo -e "${YEL}ZeroSSL не ответил, пробуем через Let's Encrypt...${NC}"
-        $ACME_BIN --issue -d "$DOMAIN" -w /var/www/html --server letsencrypt --keylength ec-256
-        RET=$?
-    fi
-else
-    RET=0
-fi
+    $ACME_BIN --issue -d "$DOMAIN" -w /var/www/html --server zerossl --keylength ec-256 || \
+    $ACME_BIN --issue -d "$DOMAIN" -w /var/www/html --server letsencrypt --keylength ec-256
 
-if [ $RET -eq 0 ]; then
     $ACME_BIN --install-cert -d "$DOMAIN" --ecc \
       --fullchain-file /var/lib/xray/cert/fullchain.pem \
       --key-file /var/lib/xray/cert/privkey.pem \
       --reloadcmd "chmod 644 /var/lib/xray/cert/privkey.pem /var/lib/xray/cert/fullchain.pem; systemctl reload nginx; systemctl restart xray"
+fi
 
-    chmod 644 /var/lib/xray/cert/privkey.pem /var/lib/xray/cert/fullchain.pem
-
-    echo -e "\n${GRN}========================================"
-    echo    "✅  Сертификат успешно настроен и применен!"
-    echo    "✅  acme.sh настроил автообновление через cron"
-    echo    "========================================"
-    echo -e "${NC}"
-else
+# Жесткая проверка: оба файла появились и не пустые?
+if [ ! -s /var/lib/xray/cert/fullchain.pem ] || [ ! -s /var/lib/xray/cert/privkey.pem ]; then
     echo -e "\n${RED}========================================"
-    echo    "❌  ОШИБКА: не удалось выпустить сертификат через acme.sh"
-    echo    "========================================"
-    echo -e "${NC}"
+    echo    "❌  ОШИБКА: Сертификат не получен! Проверьте DNS-записи (A и AAAA)."
+    echo    "========================================${NC}"
     exit 1
 fi
+
+chmod 644 /var/lib/xray/cert/privkey.pem /var/lib/xray/cert/fullchain.pem
+echo -e "${GRN}✅ Сертификат успешно настроен и применен!${NC}"
 # ==========================================
+
+# Создание директории сайта и очистка старых маскировочных страниц
+# (подписки *.json не удаляем, чтобы повторный запуск не ломал ссылки клиентов)
+WEB_PATH="/var/www/$DOMAIN"
+mkdir -p "$WEB_PATH"
+rm -f "$WEB_PATH"/*.html 2>/dev/null
+
+# Генерируем сайт маскировку
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/xVRVx/autoXRAY/main/test/gen_page3.sh)" -- "$WEB_PATH"
 
 path_xhttp=$(openssl rand -base64 15 | tr -dc 'a-z0-9' | head -c 6)
 path_subpage=$(openssl rand -base64 15 | tr -dc 'A-Za-z0-9' | head -c 20)
@@ -295,7 +424,7 @@ AUTH_MSG=$(echo "$RAND_AUTH" | cut -d'|' -f2)
 # этого скрипта (print_config). Отпечаток считается по JSON профиля без
 # LastUpdated; при несовпадении используется встроенная копия pinned-commit.
 GRIMBIRD_REPO="GrimbirdUsers/ru-routing-dat"
-GRIMBIRD_PINNED_COMMIT="c946da826938a08220858ea9bd4b8fbdac7eae62"
+GRIMBIRD_PINNED_COMMIT="44782ee3175cfc03ce7b2be535256b85ddf77834"
 GRIMBIRD_PROFILE_FP="0b9f8d7ffb11bb8d80a1f70232e9f1e5127da67347f77ef8f963994d3d60a11c"
 GRIMBIRD_DEEPLINK_URLS=(
     "https://raw.githubusercontent.com/${GRIMBIRD_REPO}/main/HAPP/DEFAULT.DEEPLINK"
@@ -406,6 +535,8 @@ server {
         add_header profile-title "base64:YXV0b1hSQVkgR3JpbWJpcmQ=";
         add_header routing "$GRIMBIRD_DEEPLINK";
         add_header routing-enable 1;
+        add_header socks-auth-mode auto;
+        add_header http-auth-mode auto;
         try_files \$uri =404;
     }
 
@@ -451,6 +582,7 @@ $NGINX_web_proxy
 
 server {
     listen 80;
+    ${IPV6_LISTEN}
     server_name $DOMAIN;
 
     location /.well-known/acme-challenge/ {
@@ -463,7 +595,7 @@ server {
 }
 EOF
 
-systemctl restart nginx
+nginx -t && systemctl restart nginx || { echo -e "${RED}❌ Ошибка конфигурации nginx!${NC}"; exit 1; }
 echo -e "${GRN}✅ Конфигурация nginx обновлена.${NC}"
 
 SCRIPT_DIR=/usr/local/etc/xray
@@ -483,8 +615,8 @@ cat << 'EOF' | envsubst > "$SCRIPT_DIR/config.json"
 {
   "log": {
     "dnsLog": false,
-    "access": "/var/log/xray/access.log",
-    "error": "/var/log/xray/error.log",
+    "access": "none",
+    "error": "none",
     "loglevel": "none"
   },
   "dns": {

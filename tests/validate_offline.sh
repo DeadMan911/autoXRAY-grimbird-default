@@ -333,7 +333,7 @@ fi
 
 # ----------------------------------------------------------------------------
 sect "T11. Проверка конфигураций реальным ядром Xray (опционально)"
-# XRAY_BIN=/path/to/xray — бинарник ядра (той же версии, что ставит скрипт: v26.10.31).
+# XRAY_BIN=/path/to/xray — бинарник ядра (той же версии, что ставит скрипт: v26.11.9).
 # GEO_DAT_DIR — каталог с geosite.dat/geoip.dat от Grimbird (клон ru-routing-dat).
 XRAY_BIN="${XRAY_BIN:-}"
 if [[ -z "$XRAY_BIN" ]] && command -v xray >/dev/null 2>&1; then XRAY_BIN="$(command -v xray)"; fi
@@ -364,6 +364,26 @@ if [[ -n "$XRAY_BIN" && -x "$XRAY_BIN" && -n "${DAT_DIR:-}" && -f "$DAT_DIR/geos
 else
     skip "xray-бинарник или гео-базы не найдены (XRAY_BIN=..., GEO_DAT_DIR=...)"
 fi
+
+# ----------------------------------------------------------------------------
+sect "T12. Порт v165: ACME-блок содержит улучшения (HOME, перевыпуск, очистка, жёсткая проверка)"
+for pat in 'export HOME=/root' 'openssl x509.*-checkhost' 'openssl x509.*-checkend 604800' 'Le_Domain=' 'rm -rf "\$HOME/.acme.sh' '\[ ! -s /var/lib/xray/cert/fullchain.pem \] \|\| \[ ! -s /var/lib/xray/cert/privkey.pem \]' ; do
+    if grep -Eq "$pat" "$SCRIPT"; then ok "ACME: найден паттерн /$pat/"; else bad "ACME: отсутствует /$pat/"; fi
+done
+
+# ----------------------------------------------------------------------------
+sect "T13. Согласованность метаданных (commit-иды и версия баннера)"
+GC="$(sed -n 's/^GRIMBIRD_PINNED_COMMIT=\"\(.*\)\"$/\1/p' "$SCRIPT")"
+GA="$(grep -oE 'Зафиксированный commit: `?[0-9a-f]{7,40}' "$ROOT/third_party/ATTRIBUTION.md" | grep -oE '[0-9a-f]{7,40}' | head -1)"
+GR="$(grep -oE 'GrimbirdUsers/ru-routing-dat \| `[0-9a-f]{7,40}' "$ROOT/README.md" | grep -oE '[0-9a-f]{7,40}' | head -1)"
+if [[ "$GC" == "$GA" && "$GC" == "$GR" ]]; then ok "Grimbird commit согласован: $GC"; else bad "Grimbird commit рассинхрон: script=$GC attr=$GA readme=$GR"; fi
+if grep -q 'Версия: 165-grimbird-default' "$SCRIPT"; then ok "баннер версии = 165-grimbird-default"; else bad "баннер версии не 165"; fi
+if grep -q 'f8dbf2c538a1fcf165b03e06a06a58ab88860b29' "$ROOT/third_party/ATTRIBUTION.md"; then ok "ATTRIBUTION cites autoXRAY f8dbf2c"; else bad "ATTRIBUTION всё ещё ссылается на старый autoXRAY commit"; fi
+
+# ----------------------------------------------------------------------------
+sect "T14. Инвариант: одна версия Xray в скрипте и тестах"
+if grep -q 'v26.10.31' "$SCRIPT"; then bad "найдена устаревшая версия Xray v26.10.31"; else ok "устаревшая версия v26.10.31 отсутствует в скрипте"; fi
+if grep -q 'v26.11.9' "$SCRIPT"; then ok "Xray v26.11.9 присутствует в скрипте"; else bad "Xray v26.11.9 отсутствует"; fi
 
 # ----------------------------------------------------------------------------
 echo

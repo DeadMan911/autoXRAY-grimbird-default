@@ -12,13 +12,13 @@ VLESS XHTTP TLS (stream-up), VLESS RAW TLS VISION, Hysteria2, Telegram Web Proxy
 
 | Источник | Commit | Дата |
 |---|---|---|
-| xVRVx/autoXRAY | `161c13e61bb8d2776d9dd46e85347844a23d3469` | 2026-10-31 19:10:46 +0300 |
-| GrimbirdUsers/ru-routing-dat | `c946da826938a08220858ea9bd4b8fbdac7eae62` | 2026-10-25 00:10:13 +0000 |
+| xVRVx/autoXRAY | `f8dbf2c538a1fcf165b03e06a06a58ab88860b29` | 2026-11-20 10:27:01 +0000 |
+| GrimbirdUsers/ru-routing-dat | `44782ee3175cfc03ce7b2be535256b85ddf77834` | 2026-11-22 00:09:22 +0000 |
 
 Копии файлов профиля на зафиксированный commit: `third_party/` (SHA256 в
 `third_party/SHA256SUMS.txt`, атрибуция в `third_party/ATTRIBUTION.md`).
 
-Проверенная версия Xray-ядра установщика: `v26.10.31` (без изменений).
+Проверенная версия Xray-ядра установщика: `v26.11.9` (обновлено до v165).
 
 ## Как это работает в Happ (результаты проверки)
 
@@ -51,7 +51,7 @@ VLESS XHTTP TLS (stream-up), VLESS RAW TLS VISION, Hysteria2, Telegram Web Proxy
    применяется к JSON), поэтому пины хостов продублированы в `dns.hosts`
    каждого клиентского конфига подписки.
 
-**Следствие (подтверждено экспериментом на Xray v26.10.31):** простая замена
+**Следствие (подтверждено экспериментом на Xray v26.10.31, историческая заметка):** простая замена
 HTTP-заголовка `routing` на профиль Grimbird сломала бы подписку — старые теги
 autoXRAY (`geosite:category-ads`, `geosite:f-droid`,
 `geosite:category-ip-geo-detect`) отсутствуют в гео-базах Grimbird, и ядро не
@@ -82,10 +82,15 @@ Grimbird, а не встроенные в приложение.
 outbounds — `proxy` первый), `UseChunkFiles`/`LastUpdated`/`Name` (поля
 профиля Happ, переданы в заголовке как есть).
 
-## Изменения относительно оригинального autoXRAY2.sh (v157)
+## Изменения относительно оригинального autoXRAY2.sh (v165)
 
-Протоколы, порты, инбаунды, аутбаунды, маскировочный сайт, ACME, BBR,
-sysctl, Telegram Web Proxy — **без изменений**.
+Базовая версия установщика обновлена до v165 (`f8dbf2c`, 2026-11-20):
+добавлены swap, лимиты/PAM/journald, расширенный sysctl, тюнинг nginx,
+drop-in Xray (GOMEMLIMIT), IPv6-детект для ACME, `nginx -t` перед reload,
+обработка ошибок установки, очистка `WEB_PATH`, `curl -fsSL`, дефолт mtp `n`.
+
+Протоколы, порты, инбаунды, аутбаунды, маскировочный сайт, Telegram Web Proxy —
+**без изменений**. ACME/BBR/sysctl — перенесены из v165 (см. выше).
 
 1. **Заголовок `routing`**: встроенный профиль «autoXRAY» (базы Loyalsoldier,
    `DirectSites: category-ru+private`, `BlockSites: category-ads`) заменён на
@@ -190,6 +195,22 @@ sysctl, Telegram Web Proxy — **без изменений**.
   и официальной документации; тестирования на реальном устройстве с реальной
   подпиской в рамках этой работы не проводилось (установщик не запускался).
 
+## Примечания по установщику (v165-синк)
+
+- **Логи Xray отключены** (`access`/`error` → `none`, `loglevel: none`) —
+  экономит диск и I/O. Для отладки временно замените `"none"` на `"warning"`
+  в `/usr/local/etc/xray/config.json` и перезапустите `systemctl restart xray`.
+- **`noGRPCHeader: false`** (v157-пейринг) сохранён осознанно: nginx использует
+  `grpc_pass`, и gRPC-заголовок может быть нужен для корректной работы. В
+  апстриме v165 он переключён на `true`; здесь оставлено как есть (отклонение
+  зафиксировано аудитом комитета).
+- **Повторный запуск скрипта** безопасен для подписок клиентов (файлы
+  `*.json` не удаляются), но пересобирает маскировочный сайт и меняет
+  `path_xhttp`/`path_subpage`; старые ссылки продолжают работать, новые
+  появляются на странице. При сбое выпуска сертификата скрипт остановится с
+  ошибкой, а HTML-страница может быть временно удалена — повторный запуск
+  после исправления DNS/сети всё восстановит.
+
 ## Установка
 
 Требования — как у оригинала: чистый Debian 12/13, root, A-запись домена на IP
@@ -222,7 +243,7 @@ XRAY_BIN=/path/to/xray GEO_DAT_DIR=/path/to/ru-routing-dat bash tests/validate_o
 рендер nginx-конфига и заголовков `routing`/`routing-enable`/`profile-title`;
 авторские уведомления; отсутствие секретов; при наличии ядра Xray —
 `xray -test` всех конфигов с `XRAY_LOCATION_ASSET`, указывающим на гео-базы
-Grimbird (проверено на Xray v26.10.31: `Configuration OK`).
+Grimbird (проверено на Xray v26.10.31: `Configuration OK`; актуальная проверка — v26.11.9).
 
 ## Лицензия и авторство
 
